@@ -2,11 +2,11 @@
 name = "llm-request-log"
 version = "0.1.0"
 edition = "2021"
-description = "Append-only JSONL request/response log for LLM calls"
+description = "Structured log of LLM API requests with IDs, timing, and token counts"
 license = "MIT"
 repository = "https://github.com/MukundaKatta/llm-request-log-rs"
-keywords = ["llm", "logging", "audit", "jsonl", "tracing"]
-categories = ["api-bindings"]
+keywords = ["llm", "logging", "observability", "agent", "audit"]
+categories = ["development-tools"]
 exclude = ["target/*", ".github/*", "*.log"]
 
 [dependencies]

@@ -1,210 +1,148 @@
 /*!
-llm-request-log: append-only JSONL request/response log for LLM calls.
+llm-request-log: structured audit log of LLM API requests.
 
-Write a structured log entry for every LLM request your agent makes. Entries
-are newline-delimited JSON. Useful for debugging, cost auditing, and replay.
+Records each request with a generated ID, model, token counts, latency,
+and optional metadata. Useful for cost attribution, debugging, and replay.
 
 ```rust
-use llm_request_log::{RequestLog, LogEntry};
-use serde_json::json;
+use llm_request_log::RequestLog;
 
-let log = RequestLog::in_memory();
-log.record(
-    "claude-sonnet-4-6",
-    &[json!({"role": "user", "content": "hello"})],
-    &json!({"content": [{"type": "text", "text": "Hi!"}]}),
-    120,
-).unwrap();
+let mut log = RequestLog::new();
+log.record("req-1", "claude-opus-4-7", 200, 150, 1200);
 assert_eq!(log.len(), 1);
 ```
 */
 
 use serde_json::Value;
-use std::io::{self, Write};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-fn now_f64() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
-
-/// One log entry.
+/// A single logged LLM request.
 #[derive(Debug, Clone)]
 pub struct LogEntry {
+    pub request_id: String,
     pub model: String,
-    pub messages: Vec<Value>,
-    pub response: Value,
-    pub duration_ms: u64,
-    pub timestamp: f64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub latency_ms: u64,
+    pub metadata: Option<Value>,
+    pub error: Option<String>,
 }
 
 impl LogEntry {
-    pub fn to_json(&self) -> Value {
-        serde_json::json!({
-            "model": self.model,
-            "messages": self.messages,
-            "response": self.response,
-            "duration_ms": self.duration_ms,
-            "timestamp": self.timestamp,
-        })
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens + self.output_tokens
     }
 
-    /// Serialize to a single JSONL line.
-    pub fn to_jsonl(&self) -> String {
-        serde_json::to_string(&self.to_json()).unwrap_or_default()
+    pub fn is_error(&self) -> bool {
+        self.error.is_some()
     }
 }
 
-// ---- Sink trait -----------------------------------------------------------
-
-trait Sink: Send + Sync {
-    fn append(&self, entry: &LogEntry) -> io::Result<()>;
-    fn entries(&self) -> Vec<LogEntry>;
-}
-
-// ---- InMemory sink --------------------------------------------------------
-
-struct InMemory {
-    entries: Mutex<Vec<LogEntry>>,
-}
-
-impl Sink for InMemory {
-    fn append(&self, entry: &LogEntry) -> io::Result<()> {
-        self.entries.lock().unwrap().push(entry.clone());
-        Ok(())
-    }
-
-    fn entries(&self) -> Vec<LogEntry> {
-        self.entries.lock().unwrap().clone()
-    }
-}
-
-// ---- File sink ------------------------------------------------------------
-
-struct FileSink {
-    path: std::path::PathBuf,
-    file: Mutex<std::fs::File>,
-}
-
-impl FileSink {
-    fn new(path: impl Into<std::path::PathBuf>) -> io::Result<Self> {
-        let path = path.into();
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        Ok(Self {
-            path,
-            file: Mutex::new(file),
-        })
-    }
-}
-
-impl Sink for FileSink {
-    fn append(&self, entry: &LogEntry) -> io::Result<()> {
-        let line = entry.to_jsonl() + "\n";
-        let mut f = self.file.lock().unwrap();
-        f.write_all(line.as_bytes())
-    }
-
-    fn entries(&self) -> Vec<LogEntry> {
-        // Read back from disk.
-        let content = std::fs::read_to_string(&self.path).unwrap_or_default();
-        content
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .filter_map(|v| {
-                Some(LogEntry {
-                    model: v["model"].as_str()?.to_owned(),
-                    messages: v["messages"].as_array()?.clone(),
-                    response: v["response"].clone(),
-                    duration_ms: v["duration_ms"].as_u64()?,
-                    timestamp: v["timestamp"].as_f64()?,
-                })
-            })
-            .collect()
-    }
-}
-
-// ---- RequestLog -----------------------------------------------------------
-
-/// An LLM request/response logger.
+/// Append-only log of LLM API requests.
+#[derive(Debug, Default)]
 pub struct RequestLog {
-    sink: Arc<dyn Sink>,
+    entries: Vec<LogEntry>,
 }
 
 impl RequestLog {
-    /// Create an in-memory log (no file I/O).
-    pub fn in_memory() -> Self {
-        Self {
-            sink: Arc::new(InMemory { entries: Mutex::new(Vec::new()) }),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Create a file-backed JSONL log, appending to `path`.
-    pub fn file(path: impl Into<std::path::PathBuf>) -> io::Result<Self> {
-        Ok(Self {
-            sink: Arc::new(FileSink::new(path)?),
-        })
-    }
-
-    /// Record one LLM call.
+    /// Record a successful request.
     pub fn record(
-        &self,
-        model: &str,
-        messages: &[Value],
-        response: &Value,
-        duration_ms: u64,
-    ) -> io::Result<()> {
-        let entry = LogEntry {
-            model: model.to_owned(),
-            messages: messages.to_vec(),
-            response: response.clone(),
-            duration_ms,
-            timestamp: now_f64(),
-        };
-        self.sink.append(&entry)
+        &mut self,
+        request_id: impl Into<String>,
+        model: impl Into<String>,
+        input_tokens: u64,
+        output_tokens: u64,
+        latency_ms: u64,
+    ) {
+        self.entries.push(LogEntry {
+            request_id: request_id.into(),
+            model: model.into(),
+            input_tokens,
+            output_tokens,
+            latency_ms,
+            metadata: None,
+            error: None,
+        });
     }
 
-    /// All recorded entries.
-    pub fn entries(&self) -> Vec<LogEntry> {
-        self.sink.entries()
+    /// Record a request with metadata.
+    pub fn record_with_meta(
+        &mut self,
+        request_id: impl Into<String>,
+        model: impl Into<String>,
+        input_tokens: u64,
+        output_tokens: u64,
+        latency_ms: u64,
+        metadata: Value,
+    ) {
+        self.entries.push(LogEntry {
+            request_id: request_id.into(),
+            model: model.into(),
+            input_tokens,
+            output_tokens,
+            latency_ms,
+            metadata: Some(metadata),
+            error: None,
+        });
     }
 
-    /// Number of recorded entries.
-    pub fn len(&self) -> usize {
-        self.entries().len()
+    /// Record a failed request.
+    pub fn record_error(
+        &mut self,
+        request_id: impl Into<String>,
+        model: impl Into<String>,
+        error: impl Into<String>,
+        latency_ms: u64,
+    ) {
+        self.entries.push(LogEntry {
+            request_id: request_id.into(),
+            model: model.into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            latency_ms,
+            metadata: None,
+            error: Some(error.into()),
+        });
     }
 
-    /// True if no entries have been recorded.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub fn entries(&self) -> &[LogEntry] { &self.entries }
+
+    pub fn get(&self, request_id: &str) -> Option<&LogEntry> {
+        self.entries.iter().find(|e| e.request_id == request_id)
     }
 
-    /// Entries for a specific model.
-    pub fn by_model(&self, model: &str) -> Vec<LogEntry> {
-        self.entries()
-            .into_iter()
-            .filter(|e| e.model == model)
-            .collect()
+    pub fn by_model(&self, model: &str) -> Vec<&LogEntry> {
+        self.entries.iter().filter(|e| e.model == model).collect()
     }
 
-    /// Total duration across all recorded calls.
-    pub fn total_duration_ms(&self) -> u64 {
-        self.entries().iter().map(|e| e.duration_ms).sum()
+    pub fn errors(&self) -> Vec<&LogEntry> {
+        self.entries.iter().filter(|e| e.is_error()).collect()
     }
-}
 
-impl std::fmt::Debug for RequestLog {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RequestLog")
-            .field("entries", &self.len())
-            .finish()
+    pub fn total_input_tokens(&self) -> u64 {
+        self.entries.iter().map(|e| e.input_tokens).sum()
     }
+
+    pub fn total_output_tokens(&self) -> u64 {
+        self.entries.iter().map(|e| e.output_tokens).sum()
+    }
+
+    pub fn avg_latency_ms(&self) -> f64 {
+        if self.entries.is_empty() { return 0.0; }
+        let sum: u64 = self.entries.iter().map(|e| e.latency_ms).sum();
+        sum as f64 / self.entries.len() as f64
+    }
+
+    pub fn slowest(&self) -> Option<&LogEntry> {
+        self.entries.iter().max_by_key(|e| e.latency_ms)
+    }
+
+    pub fn clear(&mut self) { self.entries.clear(); }
 }
 
 #[cfg(test)]
@@ -212,106 +150,112 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn make_log() -> RequestLog {
-        let log = RequestLog::in_memory();
-        log.record(
-            "claude-sonnet-4-6",
-            &[json!({"role": "user", "content": "hello"})],
-            &json!({"content": [{"type": "text", "text": "Hi!"}]}),
-            100,
-        ).unwrap();
-        log
+    #[test]
+    fn empty_log() {
+        let log = RequestLog::new();
+        assert!(log.is_empty());
+        assert_eq!(log.len(), 0);
     }
 
     #[test]
-    fn record_creates_entry() {
-        let log = make_log();
+    fn record_single_entry() {
+        let mut log = RequestLog::new();
+        log.record("r1", "claude-opus-4-7", 100, 50, 500);
         assert_eq!(log.len(), 1);
     }
 
     #[test]
-    fn entry_fields_correct() {
-        let log = make_log();
-        let e = &log.entries()[0];
-        assert_eq!(e.model, "claude-sonnet-4-6");
-        assert_eq!(e.duration_ms, 100);
+    fn get_by_id() {
+        let mut log = RequestLog::new();
+        log.record("abc", "gpt-5.4", 200, 100, 300);
+        let e = log.get("abc").unwrap();
+        assert_eq!(e.model, "gpt-5.4");
     }
 
     #[test]
-    fn is_empty_initially() {
-        let log = RequestLog::in_memory();
+    fn get_missing_returns_none() {
+        let log = RequestLog::new();
+        assert!(log.get("nope").is_none());
+    }
+
+    #[test]
+    fn total_tokens() {
+        let mut e = LogEntry {
+            request_id: "x".into(), model: "m".into(),
+            input_tokens: 100, output_tokens: 50, latency_ms: 0,
+            metadata: None, error: None,
+        };
+        assert_eq!(e.total_tokens(), 150);
+    }
+
+    #[test]
+    fn record_error_entry() {
+        let mut log = RequestLog::new();
+        log.record_error("e1", "claude-opus-4-7", "rate limit", 50);
+        assert_eq!(log.errors().len(), 1);
+        assert!(log.get("e1").unwrap().is_error());
+    }
+
+    #[test]
+    fn by_model_filter() {
+        let mut log = RequestLog::new();
+        log.record("r1", "model-a", 10, 5, 100);
+        log.record("r2", "model-b", 10, 5, 100);
+        log.record("r3", "model-a", 10, 5, 100);
+        assert_eq!(log.by_model("model-a").len(), 2);
+        assert_eq!(log.by_model("model-b").len(), 1);
+    }
+
+    #[test]
+    fn total_input_tokens() {
+        let mut log = RequestLog::new();
+        log.record("r1", "m", 100, 0, 0);
+        log.record("r2", "m", 200, 0, 0);
+        assert_eq!(log.total_input_tokens(), 300);
+    }
+
+    #[test]
+    fn total_output_tokens() {
+        let mut log = RequestLog::new();
+        log.record("r1", "m", 0, 50, 0);
+        log.record("r2", "m", 0, 75, 0);
+        assert_eq!(log.total_output_tokens(), 125);
+    }
+
+    #[test]
+    fn avg_latency() {
+        let mut log = RequestLog::new();
+        log.record("r1", "m", 0, 0, 100);
+        log.record("r2", "m", 0, 0, 200);
+        assert!((log.avg_latency_ms() - 150.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn avg_latency_empty() {
+        assert_eq!(RequestLog::new().avg_latency_ms(), 0.0);
+    }
+
+    #[test]
+    fn slowest_entry() {
+        let mut log = RequestLog::new();
+        log.record("r1", "m", 0, 0, 100);
+        log.record("r2", "m", 0, 0, 999);
+        assert_eq!(log.slowest().unwrap().request_id, "r2");
+    }
+
+    #[test]
+    fn record_with_metadata() {
+        let mut log = RequestLog::new();
+        log.record_with_meta("r1", "m", 10, 5, 100, json!({"tag": "test"}));
+        let e = log.get("r1").unwrap();
+        assert!(e.metadata.is_some());
+    }
+
+    #[test]
+    fn clear_resets_log() {
+        let mut log = RequestLog::new();
+        log.record("r1", "m", 10, 5, 100);
+        log.clear();
         assert!(log.is_empty());
-    }
-
-    #[test]
-    fn multiple_records() {
-        let log = RequestLog::in_memory();
-        for i in 0..5u64 {
-            log.record("m", &[], &json!(null), i * 10).unwrap();
-        }
-        assert_eq!(log.len(), 5);
-    }
-
-    #[test]
-    fn by_model_filters() {
-        let log = RequestLog::in_memory();
-        log.record("m1", &[], &json!(null), 10).unwrap();
-        log.record("m2", &[], &json!(null), 20).unwrap();
-        log.record("m1", &[], &json!(null), 30).unwrap();
-        assert_eq!(log.by_model("m1").len(), 2);
-        assert_eq!(log.by_model("m2").len(), 1);
-    }
-
-    #[test]
-    fn total_duration_sums() {
-        let log = RequestLog::in_memory();
-        log.record("m", &[], &json!(null), 100).unwrap();
-        log.record("m", &[], &json!(null), 200).unwrap();
-        assert_eq!(log.total_duration_ms(), 300);
-    }
-
-    #[test]
-    fn entry_to_json_has_fields() {
-        let log = make_log();
-        let j = log.entries()[0].to_json();
-        assert_eq!(j["model"], "claude-sonnet-4-6");
-        assert_eq!(j["duration_ms"], 100);
-        assert!(j["timestamp"].as_f64().unwrap() > 0.0);
-    }
-
-    #[test]
-    fn entry_to_jsonl_is_single_line() {
-        let log = make_log();
-        let line = log.entries()[0].to_jsonl();
-        assert!(!line.contains('\n'));
-        assert!(line.starts_with('{'));
-    }
-
-    #[test]
-    fn file_log_round_trips() {
-        use std::io::Write;
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("llm_request_log_test_{}.jsonl", std::process::id()));
-        {
-            let log = RequestLog::file(&path).unwrap();
-            log.record("m", &[json!({"role": "user", "content": "q"})], &json!("r"), 50).unwrap();
-            log.record("m2", &[], &json!(null), 75).unwrap();
-        }
-        let log2 = RequestLog::file(&path).unwrap();
-        assert_eq!(log2.len(), 2);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn debug_format() {
-        let log = RequestLog::in_memory();
-        let s = format!("{:?}", log);
-        assert!(s.contains("RequestLog"));
-    }
-
-    #[test]
-    fn timestamp_is_positive() {
-        let log = make_log();
-        assert!(log.entries()[0].timestamp > 0.0);
     }
 }
