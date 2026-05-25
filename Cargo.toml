@@ -1,0 +1,13 @@
+[package]
+name = "llm-request-log"
+version = "0.1.0"
+edition = "2021"
+description = "Append-only JSONL request/response log for LLM calls"
+license = "MIT"
+repository = "https://github.com/MukundaKatta/llm-request-log-rs"
+keywords = ["llm", "logging", "audit", "jsonl", "tracing"]
+categories = ["api-bindings"]
+exclude = ["target/*", ".github/*", "*.log"]
+
+[dependencies]
+serde_json = "1"
